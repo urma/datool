@@ -21,10 +21,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      - name: Install unzip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install unzip -y
+
+      - name: Install toolchain via mise
+        uses: jdx/mise-action@v3
+
+      - name: Install Rust components
+        shell: bash
+        run: rustup component add clippy rustfmt
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
