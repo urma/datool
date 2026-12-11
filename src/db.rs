@@ -27,8 +27,17 @@ impl DatabaseEntry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DatabaseInfo {
+    pub system: Option<String>,
+    pub source: String,
+    pub game_count: usize,
+    pub rom_count: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct DatabaseIndex {
+    info: DatabaseInfo,
     by_sha256: HashMap<String, DatabaseEntry>,
     by_md5: HashMap<String, DatabaseEntry>,
     by_crc32: HashMap<u32, DatabaseEntry>,
@@ -41,10 +50,15 @@ impl DatabaseIndex {
 
     pub fn from_entries(entries: Vec<DatabaseEntry>) -> Self {
         let mut index = Self::new();
+        index.info.rom_count = entries.len();
         for entry in entries {
             index.insert(entry);
         }
         index
+    }
+
+    pub fn info(&self) -> &DatabaseInfo {
+        &self.info
     }
 
     pub fn insert(&mut self, entry: DatabaseEntry) {
@@ -90,13 +104,30 @@ fn entry_from_rom(rom: roxmltree::Node, source: &str) -> Option<DatabaseEntry> {
     Some(DatabaseEntry::new(&sha256, &md5, crc, size, &name, source))
 }
 
+fn header_text(header: roxmltree::Node, tag: &str) -> Option<String> {
+    header
+        .children()
+        .find(|n| n.tag_name().name() == tag)
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_system_name(root: roxmltree::Node) -> Option<String> {
+    let header = root.children().find(|n| n.tag_name().name() == "header")?;
+    header_text(header, "name").or_else(|| header_text(header, "description"))
+}
+
 /// Iterate over all `<game>` elements' `<rom>` children of a DAT root element.
-fn entries_from_games(root: roxmltree::Node, source: &str) -> Vec<DatabaseEntry> {
+fn entries_from_games(root: roxmltree::Node, source: &str) -> (usize, Vec<DatabaseEntry>) {
+    let mut game_count = 0usize;
     let mut entries = Vec::new();
     for game in root.children() {
         if game.tag_name().name() != "game" {
             continue;
         }
+        game_count += 1;
         for rom in game.children() {
             if rom.tag_name().name() != "rom" {
                 continue;
@@ -106,23 +137,33 @@ fn entries_from_games(root: roxmltree::Node, source: &str) -> Vec<DatabaseEntry>
             }
         }
     }
-    entries
+    (game_count, entries)
 }
 
+fn load_datafile(path: &Path, source: &str) -> Result<(DatabaseInfo, Vec<DatabaseEntry>)> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {source} database {}", path.display()))?;
+    let doc = Document::parse(&content)?;
+    let root = doc.root_element();
+    let system = parse_system_name(root);
+    let (game_count, entries) = entries_from_games(root, source);
+    let info = DatabaseInfo {
+        system,
+        source: source.to_string(),
+        game_count,
+        rom_count: entries.len(),
+    };
+    Ok((info, entries))
+}
+
+#[cfg(test)]
 pub fn load_nointro(path: &Path) -> Result<Vec<DatabaseEntry>> {
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read NoIntro database {}", path.display()))?;
-    let doc = Document::parse(&content)?;
-    let root = doc.root_element();
-    Ok(entries_from_games(root, "NoIntro"))
+    Ok(load_datafile(path, "NoIntro")?.1)
 }
 
+#[cfg(test)]
 pub fn load_redump(path: &Path) -> Result<Vec<DatabaseEntry>> {
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read Redump database {}", path.display()))?;
-    let doc = Document::parse(&content)?;
-    let root = doc.root_element();
-    Ok(entries_from_games(root, "Redump"))
+    Ok(load_datafile(path, "Redump")?.1)
 }
 
 /// Load a DAT database and build an in-memory index. If `source` is provided,
@@ -130,18 +171,18 @@ pub fn load_redump(path: &Path) -> Result<Vec<DatabaseEntry>> {
 /// the filename.
 pub fn load_db(path: &Path, source: Option<&str>) -> Result<DatabaseIndex> {
     let source_str = source.map(|s| s.to_ascii_lowercase());
-    let entries = match source_str.as_deref() {
-        Some("nointro") => load_nointro(path)?,
-        Some("redump") => load_redump(path)?,
+    let (info, entries) = match source_str.as_deref() {
+        Some("nointro") => load_datafile(path, "NoIntro")?,
+        Some("redump") => load_datafile(path, "Redump")?,
         Some(other) => {
             anyhow::bail!("unknown database type: {}", other);
         }
         None => {
             let lower = path.to_string_lossy().to_lowercase();
             if lower.contains("nointro") {
-                load_nointro(path)?
+                load_datafile(path, "NoIntro")?
             } else if lower.contains("redump") {
-                load_redump(path)?
+                load_datafile(path, "Redump")?
             } else {
                 anyhow::bail!(
                     "could not infer database type from '{}'; pass --db-type nointro or --db-type redump",
@@ -150,7 +191,9 @@ pub fn load_db(path: &Path, source: Option<&str>) -> Result<DatabaseIndex> {
             }
         }
     };
-    Ok(DatabaseIndex::from_entries(entries))
+    let mut index = DatabaseIndex::from_entries(entries);
+    index.info = info;
+    Ok(index)
 }
 
 #[cfg(test)]
@@ -225,6 +268,15 @@ mod tests {
         let path = std::path::Path::new("tests/fixtures/nointro_test.dat");
         let index = load_db(path, Some("nointro")).expect("should load NoIntro DB");
         assert!(!index.is_empty());
+        assert_eq!(
+            index.info(),
+            &DatabaseInfo {
+                system: Some("Nintendo - Game Boy".to_string()),
+                source: "NoIntro".to_string(),
+                game_count: 1,
+                rom_count: 1,
+            }
+        );
         assert!(
             index
                 .lookup_sha256("27e4bee8a8fddc80d48393a51fd9cdf33abc981a795f6aecc59a03a12daff881")
@@ -237,10 +289,51 @@ mod tests {
         let path = std::path::Path::new("tests/fixtures/redump_test.dat");
         let index = load_db(path, Some("redump")).expect("should load Redump DB");
         assert!(!index.is_empty());
+        assert_eq!(
+            index.info(),
+            &DatabaseInfo {
+                system: Some("Atari - ST series".to_string()),
+                source: "Redump".to_string(),
+                game_count: 1,
+                rom_count: 1,
+            }
+        );
         assert!(
             index
                 .lookup_md5("39b806d3bf69dda218b0932f7c31ec29")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn load_db_counts_games_and_roms_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let dat = dir.path().join("redump_multi.dat");
+        std::fs::write(
+            &dat,
+            r#"<?xml version="1.0"?>
+<datafile>
+  <header><description>Sony - PlayStation</description></header>
+  <game name="Game One">
+    <rom name="Game One.cue" size="10" crc="11111111" md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>
+    <rom name="Game One (Track 1).bin" size="20" crc="22222222" md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/>
+  </game>
+  <game name="Game Two">
+    <rom name="Game Two.bin" size="30" crc="33333333" md5="cccccccccccccccccccccccccccccccc"/>
+  </game>
+</datafile>"#,
+        )
+        .unwrap();
+
+        let index = load_db(&dat, Some("redump")).unwrap();
+        assert_eq!(
+            index.info(),
+            &DatabaseInfo {
+                system: Some("Sony - PlayStation".to_string()),
+                source: "Redump".to_string(),
+                game_count: 2,
+                rom_count: 3,
+            }
         );
     }
 }

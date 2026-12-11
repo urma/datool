@@ -1,9 +1,12 @@
 use crate::archive::{ArchiveEntrySource, ArchiveFormat};
-use crate::hash::{Hashes, hash_files};
+use crate::hash::Hashes;
 use anyhow::Result;
 use indicatif::{ProgressBar, ProgressStyle};
+use rayon::prelude::*;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use unarc_rs::sevenz::sevenz_archive::SevenZArchive;
@@ -35,8 +38,8 @@ fn report_processed(file: &ScannedFile) {
     );
 }
 
-/// Spinner shown on interactive terminals, independent of `--verbose`.
-struct ScanProgress {
+/// File-granularity progress display shown on interactive terminals, independent of `--verbose`.
+pub struct ScanProgress {
     bar: Option<ProgressBar>,
 }
 
@@ -46,29 +49,60 @@ impl ScanProgress {
             return Self { bar: None };
         }
         let bar = ProgressBar::new_spinner().with_style(
-            ProgressStyle::with_template("{spinner:.cyan} Scanning {pos} entries | {msg}")
+            ProgressStyle::with_template("{spinner:.cyan} Discovering files ({pos} found)")
                 .expect("valid progress template"),
         );
         bar.enable_steady_tick(Duration::from_millis(120));
-        bar.set_message("discovering files");
         Self { bar: Some(bar) }
     }
 
-    fn update(&self, message: impl Into<String>) {
+    #[cfg(test)]
+    fn hidden_for_test() -> Self {
+        Self {
+            bar: Some(ProgressBar::hidden()),
+        }
+    }
+
+    fn inc_discovered(&self) {
+        if let Some(bar) = &self.bar {
+            bar.inc(1);
+        }
+    }
+
+    fn start_scanning(&self, total_files: u64) {
+        if let Some(bar) = &self.bar {
+            bar.set_length(total_files);
+            bar.set_position(0);
+            bar.set_style(
+                ProgressStyle::with_template(
+                    "{spinner:.cyan} [{elapsed_precise}] [{bar:30.cyan/blue}] {pos}/{len} files ({eta}) | {msg}",
+                )
+                .expect("valid progress template")
+                .progress_chars("=> "),
+            );
+            bar.set_message(if total_files == 0 {
+                "nothing to scan"
+            } else {
+                "starting"
+            });
+        }
+    }
+
+    fn advance_file(&self, message: impl Into<String>) {
         if let Some(bar) = &self.bar {
             bar.inc(1);
             bar.set_message(message.into());
         }
     }
 
-    fn suspend<T>(&self, f: impl FnOnce() -> T) -> T {
+    pub fn suspend<T>(&self, f: impl FnOnce() -> T) -> T {
         match &self.bar {
             Some(bar) => bar.suspend(f),
             None => f(),
         }
     }
 
-    fn finish(&mut self) {
+    pub fn finish(&mut self) {
         if let Some(bar) = self.bar.take() {
             bar.finish_and_clear();
         }
@@ -81,102 +115,198 @@ impl Drop for ScanProgress {
     }
 }
 
-/// Recursively scan `root` for files, computing hashes for each.
-/// When `verbose` is true, each processed file is reported to stderr.
-pub fn scan_dir(root: &Path, verbose: bool) -> Result<Vec<ScannedFile>> {
-    let cookie = magic::Cookie::open(magic::cookie::Flags::MIME_TYPE)?
-        .load(&magic::cookie::DatabasePaths::default())
-        .map_err(|e| anyhow::anyhow!("Failed to initialize magic: {}", e))?;
-    let walker = walkdir::WalkDir::new(root).follow_links(false).into_iter();
-    let mut progress = ScanProgress::new();
+type MagicCookie = magic::Cookie<magic::cookie::Load>;
 
-    let mut files = Vec::new();
-    let mut plain_paths = Vec::new();
-    for entry in walker {
+fn open_magic_cookie() -> Result<MagicCookie> {
+    magic::Cookie::open(magic::cookie::Flags::MIME_TYPE)?
+        .load(&magic::cookie::DatabasePaths::default())
+        .map_err(|e| anyhow::anyhow!("Failed to initialize magic: {}", e))
+}
+
+fn scanned_archive_entry(
+    archive_path: &Path,
+    format: ArchiveFormat,
+    entry_name: String,
+    data: &[u8],
+) -> ScannedFile {
+    ScannedFile {
+        path: PathBuf::from(&entry_name),
+        hashes: Hashes::from_data(data),
+        archive_source: Some(ArchiveEntrySource {
+            path: archive_path.to_path_buf(),
+            format,
+            entry_name,
+        }),
+    }
+}
+
+fn discover_files(root: &Path, progress: &ScanProgress) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in walkdir::WalkDir::new(root).follow_links(false) {
         let entry = entry?;
         if !entry.file_type().is_file() {
             continue;
         }
-        let path = entry.path().to_path_buf();
+        let path = entry.into_path();
         if is_hidden(&path) {
             continue;
         }
+        progress.inc_discovered();
+        paths.push(path);
+    }
+    Ok(paths)
+}
 
-        let mime_type = cookie
-            .file(&path)
-            .map_err(|e| anyhow::anyhow!("Magic error: {}", e))?;
-        let archive_format = ArchiveFormat::from_mime(&mime_type);
-        if archive_format == Some(ArchiveFormat::Zip) {
-            let file = std::fs::File::open(&path)?;
+fn scan_file(path: &Path, cookie: &MagicCookie) -> Result<Vec<ScannedFile>> {
+    let mime_type = cookie
+        .file(path)
+        .map_err(|e| anyhow::anyhow!("Magic error: {}", e))?;
+    let archive_format = ArchiveFormat::from_mime(&mime_type);
+    match archive_format {
+        Some(ArchiveFormat::Zip) => {
+            let file = std::fs::File::open(path)?;
             let mut archive = ZipArchive::new(file)?;
+            let mut entries = Vec::new();
             while let Some(header) = archive.get_next_entry()? {
                 if header.is_directory {
                     continue;
                 }
-                let entry_name = header.name.clone();
-                let message = format!("{}!{}", path.display(), entry_name);
-                let hashes = Hashes::from_data(&archive.read(&header)?);
-                let scanned = ScannedFile {
-                    path: PathBuf::from(&entry_name),
-                    hashes,
-                    archive_source: Some(ArchiveEntrySource {
-                        path: path.clone(),
-                        format: ArchiveFormat::Zip,
-                        entry_name,
-                    }),
-                };
-                progress.update(message);
-                if verbose {
-                    progress.suspend(|| report_processed(&scanned));
-                }
-                files.push(scanned);
+                let data = archive.read(&header)?;
+                entries.push(scanned_archive_entry(
+                    path,
+                    ArchiveFormat::Zip,
+                    header.name,
+                    &data,
+                ));
             }
-        } else if archive_format == Some(ArchiveFormat::SevenZ) {
-            let file = std::fs::File::open(&path)?;
+            Ok(entries)
+        }
+        Some(ArchiveFormat::SevenZ) => {
+            let file = std::fs::File::open(path)?;
             let mut archive = SevenZArchive::new(file)?;
+            let mut entries = Vec::new();
             while let Some(header) = archive.get_next_entry()? {
                 if header.is_directory {
                     continue;
                 }
-                let entry_name = header.name.clone();
-                let message = format!("{}!{}", path.display(), entry_name);
-                let hashes = Hashes::from_data(&archive.read(&header)?);
-                let scanned = ScannedFile {
-                    path: PathBuf::from(&entry_name),
-                    hashes,
-                    archive_source: Some(ArchiveEntrySource {
-                        path: path.clone(),
-                        format: ArchiveFormat::SevenZ,
-                        entry_name,
-                    }),
-                };
-                progress.update(message);
-                if verbose {
-                    progress.suspend(|| report_processed(&scanned));
+                let data = archive.read(&header)?;
+                entries.push(scanned_archive_entry(
+                    path,
+                    ArchiveFormat::SevenZ,
+                    header.name,
+                    &data,
+                ));
+            }
+            Ok(entries)
+        }
+        None => Ok(vec![ScannedFile {
+            path: path.to_path_buf(),
+            hashes: Hashes::compute(path)?,
+            archive_source: None,
+        }]),
+    }
+}
+
+fn scan_paths_streaming<F>(
+    paths: &[PathBuf],
+    verbose: bool,
+    progress: &mut ScanProgress,
+    mut on_file: F,
+) -> Result<usize>
+where
+    F: FnMut(ScannedFile, &ScanProgress) -> Result<()>,
+{
+    progress.start_scanning(paths.len() as u64);
+    if paths.is_empty() {
+        progress.finish();
+        return Ok(0);
+    }
+
+    let mut scanned_entries = 0usize;
+    let mut first_error: Option<anyhow::Error> = None;
+    let cancelled = AtomicBool::new(false);
+    let (tx, rx) = mpsc::channel::<Result<(PathBuf, Vec<ScannedFile>)>>();
+
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            paths.par_iter().for_each_init(
+                || open_magic_cookie().map_err(|e| e.to_string()),
+                |cookie_res, path| {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let res = match cookie_res {
+                        Ok(cookie) => {
+                            scan_file(path, cookie).map(|entries| (path.clone(), entries))
+                        }
+                        Err(err) => Err(anyhow::anyhow!("{err}")),
+                    };
+                    if res.is_err() {
+                        cancelled.store(true, Ordering::Relaxed);
+                    }
+                    if tx.send(res).is_err() {
+                        cancelled.store(true, Ordering::Relaxed);
+                    }
+                },
+            );
+            drop(tx);
+        });
+
+        for msg in rx {
+            match msg {
+                Ok((path, entries)) => {
+                    for scanned in entries {
+                        scanned_entries += 1;
+                        if verbose {
+                            progress.suspend(|| report_processed(&scanned));
+                        }
+                        if let Err(err) = on_file(scanned, progress) {
+                            cancelled.store(true, Ordering::Relaxed);
+                            first_error = Some(err);
+                            break;
+                        }
+                    }
+                    if first_error.is_some() {
+                        break;
+                    }
+                    progress.advance_file(path.display().to_string());
                 }
-                files.push(scanned);
+                Err(err) => {
+                    cancelled.store(true, Ordering::Relaxed);
+                    first_error = Some(err);
+                    break;
+                }
             }
         }
-        // Handle regular files (collect for parallel hashing)
-        else {
-            plain_paths.push(path);
-        }
-    }
-    let hashed = hash_files(&plain_paths, |path| {
-        progress.update(path.display().to_string());
     });
-    for (path, hashes) in plain_paths.iter().zip(hashed) {
-        let scanned = ScannedFile {
-            path: path.clone(),
-            hashes: hashes?,
-            archive_source: None,
-        };
-        if verbose {
-            progress.suspend(|| report_processed(&scanned));
-        }
-        files.push(scanned);
-    }
+
     progress.finish();
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    Ok(scanned_entries)
+}
+
+/// Recursively scan `root` and stream each hashed file or archive entry to `on_file`
+/// as soon as its physical file finishes hashing. Returns total scanned entries.
+pub fn scan_dir_streaming<F>(root: &Path, verbose: bool, on_file: F) -> Result<usize>
+where
+    F: FnMut(ScannedFile, &ScanProgress) -> Result<()>,
+{
+    let _ = open_magic_cookie()?;
+    let mut progress = ScanProgress::new();
+    let paths = discover_files(root, &progress)?;
+    scan_paths_streaming(&paths, verbose, &mut progress, on_file)
+}
+
+/// Recursively scan `root` for files, computing hashes for each.
+/// When `verbose` is true, each processed file is reported to stderr.
+pub fn scan_dir(root: &Path, verbose: bool) -> Result<Vec<ScannedFile>> {
+    let mut files = Vec::new();
+    scan_dir_streaming(root, verbose, |file, _| {
+        files.push(file);
+        Ok(())
+    })?;
     Ok(files)
 }
 
@@ -254,5 +384,64 @@ mod tests {
             assert_eq!(entry.hashes.crc32, expected.crc32);
             assert_eq!(entry.hashes.size, 14);
         }
+    }
+
+    #[test]
+    fn progress_uses_file_granularity_and_total_file_count() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("multi.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::write::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("a.bin", options).unwrap();
+            writer.write_all(b"alpha").unwrap();
+            writer.start_file("b.bin", options).unwrap();
+            writer.write_all(b"beta").unwrap();
+            writer.finish().unwrap();
+        }
+        std::fs::write(dir.path().join("plain.bin"), b"gamma").unwrap();
+
+        let mut progress = ScanProgress::hidden_for_test();
+        let paths = discover_files(dir.path(), &progress).unwrap();
+        assert_eq!(paths.len(), 2);
+
+        let mut observed_lengths = Vec::new();
+        let mut observed_entries = 0usize;
+        let count = scan_paths_streaming(&paths, false, &mut progress, |_, prog| {
+            observed_entries += 1;
+            if let Some(bar) = &prog.bar {
+                observed_lengths.push(bar.length());
+                // Multi-entry zip increments once per file, so position never exceeds file count - 1
+                // while callbacks are still running.
+                assert!(bar.position() < 2);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(count, 3);
+        assert_eq!(observed_entries, 3);
+        assert_eq!(observed_lengths, vec![Some(2), Some(2), Some(2)]);
+    }
+
+    #[test]
+    fn streaming_scan_stops_and_propagates_callback_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.bin"), b"one").unwrap();
+        std::fs::write(dir.path().join("b.bin"), b"two").unwrap();
+        std::fs::write(dir.path().join("c.bin"), b"three").unwrap();
+
+        let mut calls = 0usize;
+        let err = scan_dir_streaming(dir.path(), false, |_, _| {
+            calls += 1;
+            anyhow::bail!("stop early")
+        })
+        .unwrap_err();
+
+        assert_eq!(calls, 1);
+        assert!(err.to_string().contains("stop early"));
     }
 }

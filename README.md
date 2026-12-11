@@ -39,7 +39,7 @@ datool --version
 
 The global `--verbose` flag can be placed before or after the subcommand.
 
-Scan progress is shown separately on interactive terminals: a spinner reports each file/archive entry as it is hashed. It is independent of `--verbose` and is suppressed when stderr is not a terminal so piped output stays clean.
+Scan progress is shown separately on interactive terminals: a progress bar reports completed files out of the total discovered file count (with elapsed time and ETA) as files are hashed. It is independent of `--verbose` and is suppressed when stderr is not a terminal so piped output stays clean. For `scan`, `rename`, and `copy`, matches and file operations happen immediately as each file finishes hashing.
 
 Commands: `scan`, `dedupe`, `rename`, `copy`.
 
@@ -65,6 +65,8 @@ When `--db` is given without `--db-type`, datool infers the type from the databa
 
 NoIntro entries carry SHA-256; Redump entries carry MD5 + CRC-32. Matching tries SHA-256 first, then MD5, then CRC-32.
 
+Before scanning starts, commands taking `--db` print a summary line to stderr with the database system name, source type, game count, and ROM count (`DB <system> (<source>): <games> games, <roms> roms`).
+
 ---
 
 ## `scan`
@@ -85,7 +87,7 @@ datool scan [OPTIONS]
 - Recursively walks the directory (does not follow symlinks); hidden files (names starting with `.`) are skipped.
 - Prints one `MATCH <path> -> <title>` line per matched file, then a summary: `scanned N files, M matched`.
 - ZIP and 7Z archives are inspected entry-by-entry without extraction; each entry is reported with its internal name as a virtual path.
-- A progress spinner on stderr shows the number of processed entries on interactive terminals; `--verbose` is not required.
+- A progress bar on stderr shows processed files vs. total files on interactive terminals; `--verbose` is not required.
 - Omitting `--db` is a CLI error; hashes are only calculated when they can be used for matching.
 
 **Sample usage:**
@@ -208,7 +210,7 @@ datool copy [OPTIONS]
 - Scans the source directory and matches files against the database.
 - Creates the destination directory if needed.
 - Copies each matched plain file to `<destination>/<entry title>`; existing destination files are overwritten by `std::fs::copy`.
-- For archive entries, writes the decompressed ROM contents to `<destination>/<entry title>`; the internal virtual path is never used as a filesystem path.
+- For archive entries, writes a single-entry archive in the original format (`<destination>/<rom stem>.<zip|7z>`) containing the matched ROM under its canonical name; if a source archive contains multiple matched ROMs, each produces its own archive in `<destination>`. Single-entry archives whose entry already matches the canonical name are copied directly.
 - Omitting `--db` is a CLI error.
 
 **Sample usage:**
