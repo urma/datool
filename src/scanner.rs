@@ -115,14 +115,6 @@ impl Drop for ScanProgress {
     }
 }
 
-type MagicCookie = magic::Cookie<magic::cookie::Load>;
-
-fn open_magic_cookie() -> Result<MagicCookie> {
-    magic::Cookie::open(magic::cookie::Flags::MIME_TYPE)?
-        .load(&magic::cookie::DatabasePaths::default())
-        .map_err(|e| anyhow::anyhow!("Failed to initialize magic: {}", e))
-}
-
 fn scanned_archive_entry(
     archive_path: &Path,
     format: ArchiveFormat,
@@ -157,11 +149,8 @@ fn discover_files(root: &Path, progress: &ScanProgress) -> Result<Vec<PathBuf>> 
     Ok(paths)
 }
 
-fn scan_file(path: &Path, cookie: &MagicCookie) -> Result<Vec<ScannedFile>> {
-    let mime_type = cookie
-        .file(path)
-        .map_err(|e| anyhow::anyhow!("Magic error: {}", e))?;
-    let archive_format = ArchiveFormat::from_mime(&mime_type);
+fn scan_file(path: &Path) -> Result<Vec<ScannedFile>> {
+    let archive_format = ArchiveFormat::detect_path(path)?;
     match archive_format {
         Some(ArchiveFormat::Zip) => {
             let file = std::fs::File::open(path)?;
@@ -229,26 +218,18 @@ where
 
     std::thread::scope(|s| {
         s.spawn(|| {
-            paths.par_iter().for_each_init(
-                || open_magic_cookie().map_err(|e| e.to_string()),
-                |cookie_res, path| {
-                    if cancelled.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let res = match cookie_res {
-                        Ok(cookie) => {
-                            scan_file(path, cookie).map(|entries| (path.clone(), entries))
-                        }
-                        Err(err) => Err(anyhow::anyhow!("{err}")),
-                    };
-                    if res.is_err() {
-                        cancelled.store(true, Ordering::Relaxed);
-                    }
-                    if tx.send(res).is_err() {
-                        cancelled.store(true, Ordering::Relaxed);
-                    }
-                },
-            );
+            paths.par_iter().for_each(|path| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
+                let res = scan_file(path).map(|entries| (path.clone(), entries));
+                if res.is_err() {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+                if tx.send(res).is_err() {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            });
             drop(tx);
         });
 
@@ -293,7 +274,6 @@ pub fn scan_dir_streaming<F>(root: &Path, verbose: bool, on_file: F) -> Result<u
 where
     F: FnMut(ScannedFile, &ScanProgress) -> Result<()>,
 {
-    let _ = open_magic_cookie()?;
     let mut progress = ScanProgress::new();
     let paths = discover_files(root, &progress)?;
     scan_paths_streaming(&paths, verbose, &mut progress, on_file)

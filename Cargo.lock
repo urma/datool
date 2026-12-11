@@ -506,7 +506,6 @@ dependencies = [
  "crc32fast",
  "hex",
  "indicatif",
- "magic",
  "md5",
  "rayon",
  "roxmltree",
@@ -918,26 +917,6 @@ name = "lzxd"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c17f346186eccb574ba5581acefc514f0c70a642db4f96e245034a0a158a7168"
-
-[[package]]
-name = "magic"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e62384b6d418facf4c49135ce70d492e550acd5de6e425e380a5d21e8a3c3817"
-dependencies = [
- "bitflags",
- "magic-sys",
-]
-
-[[package]]
-name = "magic-sys"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a7813c89073ddea0d1979d29786cfb5bd5c8bfe19fdede15a9e6e27fe919b23"
-dependencies = [
- "pkg-config",
- "vcpkg",
-]
 
 [[package]]
 name = "md5"
@@ -1466,12 +1445,6 @@ name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
-
-[[package]]
-name = "vcpkg"
-version = "0.2.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version_check"
