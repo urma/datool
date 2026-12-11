@@ -21,6 +21,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install unzip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install unzip -y
+
       - name: Install toolchain via mise
         uses: jdx/mise-action@v3
 
