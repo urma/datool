@@ -76,6 +76,7 @@ impl Hashes {
 
 /// Compute hashes for a collection of files in parallel, preserving order.
 /// `on_progress` is called once per completed file.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn hash_files<F>(paths: &[PathBuf], on_progress: F) -> Vec<Result<Hashes>>
 where
     F: Fn(&Path) + Sync + Send,
