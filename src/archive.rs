@@ -217,12 +217,28 @@ fn persist_new(temp: NamedTempFile, destination: &Path) -> Result<File> {
 /// persisted, and synchronized. When the archive already has the canonical
 /// name but its entry does not, the source path is atomically replaced only
 /// after the same checks succeed.
+#[cfg(test)]
 pub fn rename_archive_entry(
     source: &ArchiveEntrySource,
     rom_name: &str,
     verify: bool,
     expected: &Hashes,
 ) -> Result<PathBuf> {
+    rename_archive_entry_with_log(source, rom_name, verify, expected, |src, dst| {
+        eprintln!("VERIFIED {} -> {}", src.display(), dst.display());
+    })
+}
+
+pub(crate) fn rename_archive_entry_with_log<F>(
+    source: &ArchiveEntrySource,
+    rom_name: &str,
+    verify: bool,
+    expected: &Hashes,
+    on_verified: F,
+) -> Result<PathBuf>
+where
+    F: FnOnce(&Path, &Path),
+{
     let entry_name = safe_entry_name(rom_name)?;
     let parent = source.path.parent().unwrap_or_else(|| Path::new("."));
     let archive_file_name = Path::new(entry_name).with_extension(source.format.extension());
@@ -259,11 +275,7 @@ pub fn rename_archive_entry(
                 temp.path().display()
             );
         }
-        eprintln!(
-            "VERIFIED {} -> {}",
-            source.path.display(),
-            destination.display()
-        );
+        on_verified(&source.path, &destination);
     }
 
     let persisted = if replacing_source {
@@ -281,6 +293,79 @@ pub fn rename_archive_entry(
         sync_dir(parent)?;
     }
 
+    Ok(destination)
+}
+
+fn is_single_canonical_entry(
+    archive_path: &Path,
+    format: ArchiveFormat,
+    expected_name: &str,
+) -> Result<bool> {
+    let file = File::open(archive_path)
+        .with_context(|| format!("failed to open archive {}", archive_path.display()))?;
+    let mut count = 0usize;
+    let mut matches = false;
+
+    match format {
+        ArchiveFormat::Zip => {
+            let mut archive = ZipArchive::new(file)?;
+            while let Some(header) = archive.get_next_entry()? {
+                if header.is_directory {
+                    continue;
+                }
+                count += 1;
+                if count > 1 {
+                    return Ok(false);
+                }
+                matches = header.name == expected_name;
+            }
+        }
+        ArchiveFormat::SevenZ => {
+            let mut archive = SevenZArchive::new(file)?;
+            while let Some(header) = archive.get_next_entry()? {
+                if header.is_directory {
+                    continue;
+                }
+                count += 1;
+                if count > 1 {
+                    return Ok(false);
+                }
+                matches = header.name == expected_name;
+            }
+        }
+    }
+
+    Ok(count == 1 && matches)
+}
+
+/// Copy one matched ROM entry from an archive into `dest_dir`, preserving the
+/// original archive format (`<rom_stem>.<zip|7z>`) with the entry stored under
+/// its canonical name.
+pub fn copy_archive_entry(
+    source: &ArchiveEntrySource,
+    rom_name: &str,
+    dest_dir: &Path,
+) -> Result<PathBuf> {
+    let entry_name = safe_entry_name(rom_name)?;
+    let archive_file_name = Path::new(entry_name).with_extension(source.format.extension());
+    let destination = dest_dir.join(archive_file_name);
+
+    if source.entry_name == entry_name
+        && is_single_canonical_entry(&source.path, source.format, entry_name)?
+    {
+        if source.path != destination {
+            std::fs::copy(&source.path, &destination)?;
+        }
+        return Ok(destination);
+    }
+
+    let data = read_archive_entry_data(&source.path, source.format, &source.entry_name)?;
+    let temp = NamedTempFile::with_suffix_in(format!(".{}", source.format.extension()), dest_dir)?;
+    write_archive(&temp, source.format, entry_name, &data)?;
+    let persisted = temp
+        .persist(&destination)
+        .map_err(|e| anyhow!("failed to persist {}: {}", destination.display(), e))?;
+    persisted.sync_all()?;
     Ok(destination)
 }
 
@@ -477,5 +562,47 @@ mod tests {
         assert!(safe_entry_name("../evil.txt").is_err());
         assert!(safe_entry_name("dir/evil.txt").is_err());
         assert_eq!(safe_entry_name("good.txt").unwrap(), "good.txt");
+    }
+
+    #[test]
+    fn copies_zip_and_7z_archive_entries_preserving_format() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dest_dir = tempfile::tempdir().unwrap();
+        let expected = Hashes::from_data(b"Hello, world!\n");
+
+        let zip_source = copy_fixture(&fixture("zip_test.zip", ArchiveFormat::Zip), src_dir.path());
+        let zip_dest = copy_archive_entry(&zip_source, "copied.txt", dest_dir.path()).unwrap();
+        assert_eq!(zip_dest, dest_dir.path().join("copied.zip"));
+        assert!(zip_source.path.exists());
+        assert_eq!(
+            read_archive_entry_hashes(&zip_dest, ArchiveFormat::Zip, "copied.txt").unwrap(),
+            expected
+        );
+
+        let sevenz_source = copy_fixture(
+            &fixture("7z_test.7z", ArchiveFormat::SevenZ),
+            src_dir.path(),
+        );
+        let sevenz_dest =
+            copy_archive_entry(&sevenz_source, "copied.txt", dest_dir.path()).unwrap();
+        assert_eq!(sevenz_dest, dest_dir.path().join("copied.7z"));
+        assert!(sevenz_source.path.exists());
+        assert_eq!(
+            read_archive_entry_hashes(&sevenz_dest, ArchiveFormat::SevenZ, "copied.txt").unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn copy_preserves_original_archive_bytes_when_single_canonical_entry() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dest_dir = tempfile::tempdir().unwrap();
+        let source = copy_fixture(&fixture("zip_test.zip", ArchiveFormat::Zip), src_dir.path());
+        let original_bytes = std::fs::read(&source.path).unwrap();
+
+        let dest = copy_archive_entry(&source, "test.txt", dest_dir.path()).unwrap();
+
+        assert_eq!(dest, dest_dir.path().join("test.zip"));
+        assert_eq!(std::fs::read(&dest).unwrap(), original_bytes);
     }
 }

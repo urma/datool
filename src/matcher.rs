@@ -8,23 +8,17 @@ pub struct Match {
     pub entry: DatabaseEntry,
 }
 
-/// Match scanned files against a database index by SHA-256 (primary),
+/// Match a single scanned file against a database index by SHA-256 (primary),
 /// falling back to MD5/CRC-32 keys where the entry provides them.
-pub fn match_files(files: &[ScannedFile], index: &crate::db::DatabaseIndex) -> Vec<Match> {
-    let mut matches = Vec::new();
-    for file in files {
-        let entry = index
-            .lookup_sha256(&file.hashes.sha256)
-            .or_else(|| index.lookup_md5(&file.hashes.md5))
-            .or_else(|| index.lookup_crc32(file.hashes.crc32));
-        if let Some(entry) = entry {
-            matches.push(Match {
-                scanned: file.clone(),
-                entry: entry.clone(),
-            });
-        }
-    }
-    matches
+pub fn match_file(file: &ScannedFile, index: &crate::db::DatabaseIndex) -> Option<Match> {
+    let entry = index
+        .lookup_sha256(&file.hashes.sha256)
+        .or_else(|| index.lookup_md5(&file.hashes.md5))
+        .or_else(|| index.lookup_crc32(file.hashes.crc32))?;
+    Some(Match {
+        scanned: file.clone(),
+        entry: entry.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -40,5 +34,28 @@ mod tests {
             size: 3,
         };
         assert_eq!(h.sha256, "abc");
+    }
+
+    #[test]
+    fn match_file_finds_matching_entry() {
+        let data = b"abc";
+        let hashes = Hashes::from_data(data);
+        let entry = crate::db::DatabaseEntry::new(
+            &hashes.sha256,
+            &hashes.md5,
+            hashes.crc32,
+            hashes.size,
+            "Test (U).bin",
+            "NoIntro",
+        );
+        let index = crate::db::DatabaseIndex::from_entries(vec![entry]);
+        let scanned = crate::scanner::ScannedFile {
+            path: std::path::PathBuf::from("rom.bin"),
+            hashes,
+            archive_source: None,
+        };
+
+        let matched = super::match_file(&scanned, &index).expect("should match");
+        assert_eq!(matched.entry.title, "Test (U).bin");
     }
 }
