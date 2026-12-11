@@ -24,7 +24,7 @@ Toolchain: Rust `1.100.0` via `mise.toml` (`rust = "1.100.0"`).
 - `--db <PATH>` is required for `scan`, `rename`, and `copy` (all commands that match files against a DB); `--db-type <nointro|redump>` is optional because it overrides filename-based inference. `dedupe` does not take a DB.
 - Global `--verbose` (usable before or after the subcommand) reports each processed file/archive entry on stderr as `PROCESS <path> sha256=... md5=... crc32=... size=...`.
 - **Archive support**: datool handles ZIP and 7Z archives without extraction:
-  - **File type detection**: Uses `magic` crate (libmagic) to detect MIME types (`application/zip`, `application/x-7z-compressed`) rather than simple header-byte matching.
+  - **File type detection**: Pure-Rust header/signature detection (no libmagic). Supported formats are defined by the extensible signature table in `src/archive.rs` (`ArchiveFormat::from_signature` / `detect_path`).
   - **Virtual paths**: Archive entries use their internal names as virtual paths (e.g., `rom.bin`) to avoid conflicts with physical files.
   - **On-the-fly hashing**: Hashes are computed from decompressed entry data in memory via `Hashes::from_data()` — files are never written to disk.
   - **Archive libraries**: Uses `unarc-rs` unified API with `ZipArchive` and `SevenZArchive` readers.
@@ -35,7 +35,7 @@ Toolchain: Rust `1.100.0` via `mise.toml` (`rust = "1.100.0"`).
 - `src/cli.rs` — clap subcommands: `scan`, `dedupe`, `rename`, `copy`
 - `src/hash.rs` — SHA-256 (streamed 64 KiB chunks), MD5, CRC-32; `Hashes` (with `compute()` for files and `from_data()` for in-memory data), parallel `hash_files` via rayon
 - `src/db.rs` — DAT database parsing via `roxmltree`; `DatabaseEntry`, `DatabaseIndex` (sha256/md5/crc32 keys)
-- `src/scanner.rs` — `walkdir` scan → `ScannedFile` (path + hashes); detects ZIP/7Z archives via libmagic and hashes entries without extraction
+- `src/scanner.rs` — `walkdir` scan → `ScannedFile` (path + hashes); detects ZIP/7Z archives by pure-Rust signature and hashes entries without extraction
 - `src/dedupe.rs` — duplicate grouping by SHA-256
 - `src/matcher.rs` — scanned file → database entry matching
 

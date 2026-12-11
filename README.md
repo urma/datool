@@ -7,15 +7,8 @@ A Rust CLI for managing ROM collections. It scans directories, computes content 
 ## Requirements
 
 - Rust **1.100.0** (pinned in `mise.toml`)
-- System libraries for file-type detection:
-  - `libmagic`
-  - `pkgconf` (pkg-config)
 
-On macOS with Homebrew:
-
-```bash
-brew install libmagic pkgconf
-```
+No system libraries are required for archive detection (ZIP/7Z are detected via pure-Rust file signatures).
 
 ## Build
 
@@ -226,7 +219,7 @@ datool copy --source /downloads --path /roms/library --db database.xml --db-type
 ## Archive support
 
 - Both **ZIP** and **7Z** archives are read in place; entries are never extracted to disk.
-- File types are detected with **libmagic** (via the `magic` crate) using MIME types (`application/zip`, `application/x-7z-compressed`) rather than header-byte sniffing.
+- File types are detected by pure-Rust signature matching on file headers (ZIP / 7Z magic bytes), with no native `libmagic` dependency. The signature table in `src/archive.rs` is extensible for adding new archive formats.
 - Hashes are computed from decompressed entry data in memory.
 - Archive entries use their internal names as virtual paths for reporting and dedupe/matching. Identity is hash-based, so two entries with the same name only collide when their hashes are identical — in which case they are genuine duplicates.
 - `rename` can safely rewrite ZIP/7Z archives: it tracks the physical archive path, format, and entry name for every scanned entry, so virtual paths are never used as filesystem sources.

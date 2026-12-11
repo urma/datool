@@ -1,7 +1,7 @@
 use crate::hash::Hashes;
 use anyhow::{Context, Result, anyhow, bail};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::{NamedTempFile, PersistError};
 use unarc_rs::sevenz::sevenz_archive::SevenZArchive;
@@ -14,14 +14,68 @@ pub enum ArchiveFormat {
     SevenZ,
 }
 
+struct ArchiveSignature {
+    format: ArchiveFormat,
+    offset: usize,
+    magic: &'static [u8],
+    // If set, any of these bytes must appear at `mask_offset` (used for ZIP local/empty/spanned headers).
+    mask_offset: Option<usize>,
+    mask: &'static [u8],
+}
+
+/// Signature table for supported archive formats.
+///
+/// To add a new format, extend `ArchiveFormat` and add its signatures here.
+const ARCHIVE_SIGNATURES: &[ArchiveSignature] = &[
+    ArchiveSignature {
+        format: ArchiveFormat::SevenZ,
+        offset: 0,
+        magic: &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C],
+        mask_offset: None,
+        mask: &[],
+    },
+    // ZIP local file header, empty archive (EOCD), and spanned archive marker.
+    ArchiveSignature {
+        format: ArchiveFormat::Zip,
+        offset: 0,
+        magic: b"PK",
+        mask_offset: Some(2),
+        mask: &[0x03, 0x05, 0x07],
+    },
+];
+
 impl ArchiveFormat {
-    /// Detect a supported archive format from a libmagic MIME type.
-    pub fn from_mime(mime_type: &str) -> Option<Self> {
-        match mime_type {
-            "application/zip" => Some(Self::Zip),
-            "application/x-7z-compressed" => Some(Self::SevenZ),
-            _ => None,
-        }
+    /// Detect a supported archive format from file header bytes.
+    ///
+    /// This is a pure-Rust signature check (no libmagic). It is intentionally
+    /// small and extensible via `ARCHIVE_SIGNATURES`.
+    pub fn from_signature(header: &[u8]) -> Option<Self> {
+        ARCHIVE_SIGNATURES.iter().find_map(|sig| {
+            let end = sig.offset + sig.magic.len();
+            if header.len() < end || &header[sig.offset..end] != sig.magic {
+                return None;
+            }
+            if let Some(mask_offset) = sig.mask_offset {
+                let b = *header.get(mask_offset)?;
+                if !sig.mask.contains(&b) {
+                    return None;
+                }
+            }
+            Some(sig.format)
+        })
+    }
+
+    /// Detect a supported archive format by reading a file's header.
+    pub fn detect_path(path: &Path) -> Result<Option<Self>> {
+        let mut file = File::open(path).with_context(|| {
+            format!(
+                "failed to open file for archive detection: {}",
+                path.display()
+            )
+        })?;
+        let mut buf = [0u8; 16];
+        let n = file.read(&mut buf)?;
+        Ok(Self::from_signature(&buf[..n]))
     }
 
     /// File extension used for archives of this format.
@@ -555,6 +609,47 @@ mod tests {
         assert!(!is_unsupported_persist_error(&io::Error::from(
             io::ErrorKind::AlreadyExists
         )));
+    }
+
+    #[test]
+    fn detect_format_from_signature() {
+        assert_eq!(
+            ArchiveFormat::from_signature(b"PK\x03\x04rest"),
+            Some(ArchiveFormat::Zip)
+        );
+        assert_eq!(
+            ArchiveFormat::from_signature(b"PK\x05\x06rest"),
+            Some(ArchiveFormat::Zip)
+        );
+        assert_eq!(
+            ArchiveFormat::from_signature(b"PK\x07\x08rest"),
+            Some(ArchiveFormat::Zip)
+        );
+        assert_eq!(
+            ArchiveFormat::from_signature(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00]),
+            Some(ArchiveFormat::SevenZ)
+        );
+        assert_eq!(ArchiveFormat::from_signature(b"not an archive"), None);
+        assert_eq!(ArchiveFormat::from_signature(b"PK\x01\x02"), None); // central dir, not a supported start
+        assert_eq!(ArchiveFormat::from_signature(b"P"), None);
+        assert_eq!(ArchiveFormat::from_signature(&[]), None);
+    }
+
+    #[test]
+    fn detect_format_from_fixture_paths() {
+        assert_eq!(
+            ArchiveFormat::detect_path(&fixture("zip_test.zip", ArchiveFormat::Zip).path).unwrap(),
+            Some(ArchiveFormat::Zip)
+        );
+        assert_eq!(
+            ArchiveFormat::detect_path(&fixture("7z_test.7z", ArchiveFormat::SevenZ).path).unwrap(),
+            Some(ArchiveFormat::SevenZ)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.bin");
+        std::fs::write(&plain, b"just some bytes").unwrap();
+        assert_eq!(ArchiveFormat::detect_path(&plain).unwrap(), None);
     }
 
     #[test]
